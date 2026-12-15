@@ -1,0 +1,218 @@
+import os
+import json
+import random
+import shutil
+import tempfile
+import threading
+import time
+from datetime import datetime, timedelta
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+import redis
+import requests
+import yt_dlp
+from flask import Flask
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+
+app = Flask(__name__)
+
+BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+ALLOWED_CHAT_ID = int(os.environ["TELEGRAM_CHAT_ID"])
+REDIS_URL = os.environ["REDIS_URL"]
+YOUTUBE_TOKEN_JSON = os.environ["YOUTUBE_TOKEN_JSON"]
+
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+IST = ZoneInfo("Asia/Kolkata")
+SLOTS = {1: (8, 10), 2: (13, 16), 3: (18, 20)}
+
+r = redis.from_url(REDIS_URL, decode_responses=True)
+
+
+def send_message(chat_id, text):
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={"chat_id": chat_id, "text": text},
+            timeout=20,
+        )
+    except Exception as e:
+        print("send_message error:", e)
+
+
+def get_next_slot_atomic():
+    n = r.incr("slot_counter")
+    return ((n - 1) % 3) + 1
+
+
+def get_random_publish_time(slot):
+    start_h, end_h = SLOTS[slot]
+    now = datetime.now(IST)
+
+    start = now.replace(hour=start_h, minute=0, second=0, microsecond=0)
+    end = now.replace(hour=end_h, minute=0, second=0, microsecond=0)
+
+    if now >= end:
+        start += timedelta(days=1)
+        end += timedelta(days=1)
+
+    buffer = timedelta(minutes=15)
+    if start <= now < end:
+        earliest = now + buffer
+        if earliest >= end:
+            start += timedelta(days=1)
+            end += timedelta(days=1)
+            earliest = start
+    else:
+        earliest = start
+
+    total = int((end - earliest).total_seconds())
+    return earliest + timedelta(seconds=random.randint(0, max(0, total - 1)))
+
+
+def is_valid_instagram_url(url):
+    try:
+        p = urlparse(url)
+        host = (p.hostname or "").lower()
+        if p.scheme not in ("http", "https"):
+            return False
+        if host not in ("instagram.com", "www.instagram.com", "m.instagram.com", "instagr.am"):
+            return False
+        return any(p.path.startswith(prefix) for prefix in ("/reel/", "/p/", "/tv/"))
+    except Exception:
+        return False
+
+
+def download_instagram(url, tmpdir):
+    outtmpl = os.path.join(tmpdir, "%(id)s.%(ext)s")
+    ydl_opts = {
+        "outtmpl": outtmpl,
+        "format": "best[ext=mp4]/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        return ydl.prepare_filename(info)
+
+
+def get_youtube_client():
+    info = json.loads(YOUTUBE_TOKEN_JSON)
+    creds = Credentials.from_authorized_user_info(info, SCOPES)
+    if not creds.valid and creds.refresh_token:
+        creds.refresh(Request())
+    return build("youtube", "v3", credentials=creds)
+
+
+def upload_as_short(youtube, file_path, title, publish_time):
+    suffix = " #Shorts"
+    final_title = title.strip()[:100 - len(suffix)].rstrip() + suffix
+
+    body = {
+        "snippet": {"title": final_title, "description": "", "categoryId": "22"},
+        "status": {
+            "privacyStatus": "private",
+            "publishAt": publish_time.isoformat(),
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+
+    media = MediaFileUpload(file_path, chunksize=1024 * 1024, resumable=True, mimetype="video/*")
+    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+
+    response = None
+    while response is None:
+        _, response = req.next_chunk()
+
+    return response["id"], final_title
+
+
+def parse_message(text):
+    if "|" in text:
+        link, title = [x.strip() for x in text.split("|", 1)]
+    else:
+        lines = [x.strip() for x in text.strip().split("\n") if x.strip()]
+        link = lines[0]
+        title = lines[1] if len(lines) > 1 else "Short"
+    return link, title
+
+
+def process_update(update):
+    msg = update.get("message", {})
+    text = msg.get("text", "")
+    chat_id = msg.get("chat", {}).get("id")
+
+    if chat_id != ALLOWED_CHAT_ID or not text:
+        return
+
+    link, title = parse_message(text)
+    if not is_valid_instagram_url(link):
+        send_message(chat_id, "Sahi Instagram reel/post link bhejo.")
+        return
+
+    lock = r.set("upload_lock", "1", nx=True, ex=900)
+    if not lock:
+        send_message(chat_id, "⏳ Ek upload abhi chal raha hai, thodi der baad try karo.")
+        return
+
+    tmpdir = tempfile.mkdtemp(prefix="short_")
+    try:
+        send_message(chat_id, f"⏳ Received: {title}\nDownload shuru...")
+        slot = get_next_slot_atomic()
+        publish_time = get_random_publish_time(slot)
+        file_path = download_instagram(link, tmpdir)
+        youtube = get_youtube_client()
+        video_id, final_title = upload_as_short(youtube, file_path, title, publish_time)
+
+        send_message(
+            chat_id,
+            f"✅ Uploaded!\nTitle: {final_title}\n"
+            f"📅 {publish_time.strftime('%d %b %Y, %I:%M %p IST')}\n"
+            f"🔁 Next slot: {(slot % 3) + 1}\n"
+            f"https://youtu.be/{video_id}",
+        )
+    except Exception as e:
+        send_message(chat_id, f"❌ Error: {e}")
+    finally:
+        r.delete("upload_lock")
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def telegram_poll_loop():
+    # Pehle purana webhook hata do taaki polling conflict na kare
+    try:
+        requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/deleteWebhook", timeout=15)
+    except Exception as e:
+        print("deleteWebhook error:", e)
+
+    last_update_id = 0
+    print("🤖 Polling started...")
+
+    while True:
+        try:
+            resp = requests.get(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
+                params={"offset": last_update_id + 1, "timeout": 25},
+                timeout=35,
+            ).json()
+
+            for upd in resp.get("result", []):
+                last_update_id = upd["update_id"]
+                threading.Thread(target=process_update, args=(upd,), daemon=True).start()
+        except Exception as e:
+            print("poll error:", e)
+            time.sleep(5)
+
+
+@app.route("/health")
+def health():
+    return "ok", 200
+
+
+if __name__ == "__main__":
+    threading.Thread(target=telegram_poll_loop, daemon=True).start()
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
