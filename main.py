@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timedelta
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import redis
@@ -28,6 +28,7 @@ YOUTUBE_TOKEN_JSON = os.environ["YOUTUBE_TOKEN_JSON"]
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 IST = ZoneInfo("Asia/Kolkata")
 SLOTS = {1: (8, 10), 2: (13, 16), 3: (18, 20)}
+INSTAGRAM_HOSTS = ("instagram.com", "www.instagram.com", "m.instagram.com", "instagr.am")
 
 r = redis.from_url(REDIS_URL, decode_responses=True)
 
@@ -79,9 +80,64 @@ def is_valid_instagram_url(url):
         host = (p.hostname or "").lower()
         if p.scheme not in ("http", "https"):
             return False
-        if host not in ("instagram.com", "www.instagram.com", "m.instagram.com", "instagr.am"):
+        if host not in INSTAGRAM_HOSTS:
             return False
         return any(p.path.startswith(prefix) for prefix in ("/reel/", "/p/", "/tv/"))
+    except Exception:
+        return False
+
+
+def is_instagram_share_url(url):
+    try:
+        p = urlparse(url)
+        host = (p.hostname or "").lower()
+        return (
+            p.scheme in ("http", "https")
+            and host in INSTAGRAM_HOSTS
+            and len(p.path.strip("/").split("/")) == 2
+            and p.path.startswith("/share/")
+        )
+    except Exception:
+        return False
+
+
+def resolve_instagram_share_url(url):
+    if not is_instagram_share_url(url):
+        raise ValueError("Not a supported Instagram share link.")
+
+    for _ in range(5):
+        response = requests.get(
+            url,
+            allow_redirects=False,
+            headers={"User-Agent": "Mozilla/5.0"},
+            stream=True,
+            timeout=15,
+        )
+        try:
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("Location")
+                if not location:
+                    raise ValueError("Instagram share link redirect has no destination.")
+                next_url = urljoin(url, location)
+                if not is_instagram_host_url(next_url):
+                    raise ValueError("Instagram share link redirected outside Instagram.")
+                url = next_url
+                continue
+
+            response.raise_for_status()
+            if is_valid_instagram_url(url):
+                return url
+            raise ValueError("Instagram did not redirect the share link to a Reel or post.")
+        finally:
+            response.close()
+
+    raise ValueError("Too many redirects while resolving the Instagram share link.")
+
+
+def is_instagram_host_url(url):
+    try:
+        p = urlparse(url)
+        return p.scheme in ("http", "https") and (p.hostname or "").lower() in INSTAGRAM_HOSTS
     except Exception:
         return False
 
@@ -150,8 +206,16 @@ def process_update(update):
         return
 
     link, title = parse_message(text)
+    if is_instagram_share_url(link):
+        try:
+            link = resolve_instagram_share_url(link)
+        except (requests.RequestException, ValueError) as e:
+            print("Instagram share link error:", e)
+            send_message(chat_id, "Share link resolve nahi hua. Instagram se Reel/Post ka direct link bhejo.")
+            return
+
     if not is_valid_instagram_url(link):
-        send_message(chat_id, "Sahi Instagram reel/post link bhejo.")
+        send_message(chat_id, "Sahi Instagram Reel/Post link bhejo.")
         return
 
     lock = r.set("upload_lock", "1", nx=True, ex=900)
