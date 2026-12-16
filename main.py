@@ -155,7 +155,65 @@ def download_instagram(url, tmpdir):
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
-        return ydl.prepare_filename(info)
+        duration = float(info.get("duration") or 0)
+        return ydl.prepare_filename(info), duration
+
+
+def process_video(input_path, duration, tmpdir):
+    ffmpeg_bin = shutil.which("ffmpeg") or "./ffmpeg"
+    output_path = os.path.join(tmpdir, "processed.mp4")
+
+    if duration > 5:
+        trim_s = 1.0
+        trim_duration = duration - 2.0
+    elif duration > 0:
+        trim_s = 0.3
+        trim_duration = max(1.0, duration - 0.6)
+    else:
+        trim_s = 0.0
+        trim_duration = 59.0
+
+    trim_duration = min(trim_duration, 59.0)
+    vf = (
+        "crop=iw-8:ih-8:4:4,"
+        "scale=720:1280:force_original_aspect_ratio=increase,"
+        "crop=720:1280,setsar=1,"
+        "eq=brightness=0.02:contrast=1.02:saturation=1.03"
+    )
+    af = "highpass=f=60,lowpass=f=14000,equalizer=f=1000:t=q:w=1:g=1,volume=1.02"
+    command = [
+        ffmpeg_bin,
+        "-y",
+        "-ss",
+        str(trim_s),
+        "-i",
+        input_path,
+        "-t",
+        str(trim_duration),
+        "-vf",
+        vf,
+        "-af",
+        af,
+        "-map_metadata",
+        "-1",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "24",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        output_path,
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed: {result.stderr[-500:]}")
+    return output_path
 
 
 def strip_media_metadata(file_path):
@@ -264,7 +322,8 @@ def process_update(update):
         send_message(chat_id, f"⏳ Received: {title}\nDownload shuru...")
         slot = get_next_slot_atomic()
         publish_time = get_random_publish_time(slot)
-        file_path = download_instagram(link, tmpdir)
+        raw_path, duration = download_instagram(link, tmpdir)
+        file_path = process_video(raw_path, duration, tmpdir)
         file_path = strip_media_metadata(file_path)
         youtube = get_youtube_client()
         video_id, final_title = upload_as_short(youtube, file_path, title, publish_time)
