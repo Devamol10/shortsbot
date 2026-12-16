@@ -2,6 +2,7 @@ import os
 import json
 import random
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -12,6 +13,7 @@ from zoneinfo import ZoneInfo
 import redis
 import requests
 import yt_dlp
+import imageio_ffmpeg
 from flask import Flask
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -156,6 +158,40 @@ def download_instagram(url, tmpdir):
         return ydl.prepare_filename(info)
 
 
+def strip_media_metadata(file_path):
+    base, extension = os.path.splitext(file_path)
+    clean_path = f"{base}_clean{extension}"
+    command = [
+        imageio_ffmpeg.get_ffmpeg_exe(),
+        "-y",
+        "-i",
+        file_path,
+        "-map",
+        "0",
+        "-map_metadata",
+        "-1",
+        "-map_metadata:s",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-c",
+        "copy",
+        clean_path,
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        if os.path.exists(clean_path):
+            os.remove(clean_path)
+        details = result.stderr.strip().splitlines()
+        raise RuntimeError(
+            "FFmpeg metadata stripping failed: "
+            + "\n".join(details[-10:])
+        )
+    if not os.path.isfile(clean_path) or os.path.getsize(clean_path) == 0:
+        raise RuntimeError("FFmpeg did not produce a cleaned video file.")
+    return clean_path
+
+
 def get_youtube_client():
     info = json.loads(YOUTUBE_TOKEN_JSON)
     creds = Credentials.from_authorized_user_info(info, SCOPES)
@@ -229,6 +265,7 @@ def process_update(update):
         slot = get_next_slot_atomic()
         publish_time = get_random_publish_time(slot)
         file_path = download_instagram(link, tmpdir)
+        file_path = strip_media_metadata(file_path)
         youtube = get_youtube_client()
         video_id, final_title = upload_as_short(youtube, file_path, title, publish_time)
 

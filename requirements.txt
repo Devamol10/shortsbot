@@ -4,6 +4,7 @@ requests
 yt-dlp
 redis
 tzdata
+imageio-ffmpeg
 google-api-python-client
 google-auth-oauthlib
 google-auth-httplib2
